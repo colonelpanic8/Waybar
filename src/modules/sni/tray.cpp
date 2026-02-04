@@ -11,7 +11,7 @@ namespace waybar::modules::SNI {
 Tray::Tray(const std::string& id, const Bar& bar, const Json::Value& config)
     : AModule(config, "tray", id),
       box_(bar.orientation, 0),
-      watcher_(SNI::Watcher::getInstance()),
+      watcher_(),
       host_(nb_hosts_, config, bar, std::bind(&Tray::onAdd, this, std::placeholders::_1),
             std::bind(&Tray::onRemove, this, std::placeholders::_1)) {
   box_.set_name("tray");
@@ -22,6 +22,16 @@ Tray::Tray(const std::string& id, const Bar& bar, const Json::Value& config)
   box_.get_style_context()->add_class(MODULE_CLASS);
   if (config_["spacing"].isUInt()) {
     box_.set_spacing(config_["spacing"].asUInt());
+  }
+  const auto watcher_mode =
+      config_["watcher"].isString() ? config_["watcher"].asString() : "internal";
+  if (watcher_mode == "external") {
+    watcher_ = nullptr;
+  } else {
+    if (watcher_mode != "internal") {
+      spdlog::warn("Tray: unknown watcher mode '{}', falling back to 'internal'", watcher_mode);
+    }
+    watcher_ = SNI::Watcher::getInstance();
   }
   if (config["show-passive-items"].isBool()) {
     show_passive_ = config["show-passive-items"].asBool();

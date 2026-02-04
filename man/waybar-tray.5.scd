@@ -21,6 +21,12 @@ Addressed by *tray*
 	default: false ++
 	Defines visibility of the tray icons with *Passive* status.
 
+*watcher*: ++
+	typeof: string ++
+	default: internal ++
+	Defines whether Waybar provides the StatusNotifierWatcher service itself.
+	Use *external* to rely on a separate watcher process (e.g. status-notifier-watcher).
+
 *smooth-scrolling-threshold*: ++
 	typeof: double ++
 	Threshold to be used when scrolling.

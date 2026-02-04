@@ -11,8 +11,12 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
+#include <unordered_map>
 #include <utility>
 
 #include "gdkmm/general.h"
@@ -23,8 +27,41 @@
 #include "util/gtk_icon.hpp"
 #include "util/rewrite_string.hpp"
 #include "util/string.hpp"
+#ifdef HAVE_HYPRLAND
+#include "modules/hyprland/backend.hpp"
+#endif
 
 namespace waybar::modules::wlr {
+
+#ifdef HAVE_HYPRLAND
+namespace {
+
+struct TaskKey {
+  std::string app_id;
+  std::string title;
+};
+
+struct TaskKeyHash {
+  std::size_t operator()(const TaskKey &key) const noexcept {
+    std::size_t h1 = std::hash<std::string>{}(key.app_id);
+    std::size_t h2 = std::hash<std::string>{}(key.title);
+    return h1 ^ (h2 + 0x9e3779b9 + (h1 << 6) + (h1 >> 2));
+  }
+};
+
+inline bool operator==(const TaskKey &a, const TaskKey &b) {
+  return a.app_id == b.app_id && a.title == b.title;
+}
+
+int normalize_workspace_id(int id) {
+  if (id < 0) {
+    return std::numeric_limits<int>::max() + id;
+  }
+  return id;
+}
+
+}  // namespace
+#endif
 
 /* Task class implementation */
 uint32_t Task::global_id = 0;
@@ -244,6 +281,7 @@ void Task::handle_app_id(const char *app_id) {
   } else {
     spdlog::debug(fmt::format("Task ({}) overwriting app_id '{}' with '{}'", id_, app_id_, app_id));
   }
+  app_id_raw_ = app_id;
   app_id_ = app_id;
   hide_if_ignored();
 
@@ -350,7 +388,7 @@ void Task::handle_done() {
     button.get_style_context()->remove_class("fullscreen");
   }
 
-  if (config_["active-first"].isBool() && config_["active-first"].asBool() && active())
+  if (tbar_->active_first_enabled() && active())
     tbar_->move_button(button, 0);
 
   tbar_->dp.emit();
@@ -615,6 +653,28 @@ Taskbar::Taskbar(const std::string &id, const waybar::Bar &bar, const Json::Valu
     }
   }
 
+  sort_by_workspace_ =
+      config_["sort-by-workspace"].isBool() && config_["sort-by-workspace"].asBool();
+#ifdef HAVE_HYPRLAND
+  if (sort_by_workspace_ && std::getenv("HYPRLAND_INSTANCE_SIGNATURE") == nullptr) {
+    spdlog::warn(
+        "wlr/taskbar: 'sort-by-workspace' requested but HYPRLAND_INSTANCE_SIGNATURE is not set; "
+        "disabling.");
+    sort_by_workspace_ = false;
+  }
+#else
+  if (sort_by_workspace_) {
+    spdlog::warn(
+        "wlr/taskbar: 'sort-by-workspace' requires Hyprland support in Waybar; disabling.");
+    sort_by_workspace_ = false;
+  }
+#endif
+
+  if (sort_by_workspace_ && config_["active-first"].isBool() && config_["active-first"].asBool()) {
+    spdlog::warn(
+        "wlr/taskbar: 'active-first' conflicts with 'sort-by-workspace' and will be ignored.");
+  }
+
   for (auto &t : tasks_) {
     t->handle_app_id(t->app_id().c_str());
   }
@@ -644,6 +704,133 @@ void Taskbar::update() {
     t->update();
   }
 
+ #ifdef HAVE_HYPRLAND
+  if (sort_by_workspace_) {
+    std::unordered_map<TaskKey, std::vector<int>, TaskKeyHash> by_title;
+    std::unordered_map<std::string, std::vector<int>> by_app_id;
+
+    try {
+      const Json::Value clients = hyprland::IPC::inst().getSocket1JsonReply("clients");
+      if (clients.isArray()) {
+        for (const Json::Value &client : clients) {
+          if (!client.isObject()) {
+            continue;
+          }
+          if (!client["class"].isString()) {
+            continue;
+          }
+          if (!client.isMember("workspace") || !client["workspace"]["id"].isInt()) {
+            continue;
+          }
+
+          const std::string klass = client["class"].asString();
+          const std::string title = client["title"].isString() ? client["title"].asString() : "";
+          const int workspace_id = client["workspace"]["id"].asInt();
+
+          by_app_id[klass].push_back(workspace_id);
+          if (!title.empty()) {
+            by_title[{klass, title}].push_back(workspace_id);
+          }
+
+          if (client["initialClass"].isString()) {
+            const std::string initial_class = client["initialClass"].asString();
+            if (!initial_class.empty() && initial_class != klass) {
+              by_app_id[initial_class].push_back(workspace_id);
+              if (!title.empty()) {
+                by_title[{initial_class, title}].push_back(workspace_id);
+              }
+            }
+          }
+        }
+      }
+    } catch (const std::exception &e) {
+      spdlog::warn("wlr/taskbar: failed to query Hyprland clients for workspace sorting: {}",
+                   e.what());
+    }
+
+    auto take_workspace_id = [&](const std::string &app_id,
+                                 const std::string &title) -> std::optional<int> {
+      if (!title.empty()) {
+        auto it = by_title.find({app_id, title});
+        if (it != by_title.end() && !it->second.empty()) {
+          int ws = it->second.front();
+          it->second.erase(it->second.begin());
+          return ws;
+        }
+      }
+
+      auto it = by_app_id.find(app_id);
+      if (it != by_app_id.end() && !it->second.empty()) {
+        int ws = it->second.front();
+        it->second.erase(it->second.begin());
+        return ws;
+      }
+
+      return std::nullopt;
+    };
+
+    std::unordered_map<uint32_t, int> workspace_by_task_id;
+    const int unknown_ws = std::numeric_limits<int>::max();
+
+    for (auto &task : tasks_) {
+      const std::string title = task->title();
+      const std::string raw_app_id = task->app_id_raw();
+      const std::string mapped_app_id = task->app_id();
+
+      int workspace_id = unknown_ws;
+      if (!raw_app_id.empty()) {
+        if (auto ws = take_workspace_id(raw_app_id, title); ws.has_value()) {
+          workspace_id = normalize_workspace_id(*ws);
+        }
+      }
+      if (workspace_id == unknown_ws && !mapped_app_id.empty() && mapped_app_id != raw_app_id) {
+        if (auto ws = take_workspace_id(mapped_app_id, title); ws.has_value()) {
+          workspace_id = normalize_workspace_id(*ws);
+        }
+      }
+
+      workspace_by_task_id.emplace(task->id(), workspace_id);
+    }
+
+    const bool sort_by_app_id =
+        config_["sort-by-app-id"].isBool() && config_["sort-by-app-id"].asBool();
+
+    auto get_ws = [&](const TaskPtr &task) -> int {
+      auto it = workspace_by_task_id.find(task->id());
+      if (it == workspace_by_task_id.end()) {
+        return unknown_ws;
+      }
+      return it->second;
+    };
+
+    std::stable_sort(
+        tasks_.begin(), tasks_.end(),
+        [&](const std::unique_ptr<Task> &a, const std::unique_ptr<Task> &b) {
+          const int wa = get_ws(a);
+          const int wb = get_ws(b);
+          if (wa != wb) {
+            return wa < wb;
+          }
+          if (sort_by_app_id) {
+            return a->app_id() < b->app_id();
+          }
+          return false;
+        });
+
+    for (unsigned long i = 0; i < tasks_.size(); i++) {
+      move_button(tasks_[i]->button, i);
+    }
+  } else if (config_["sort-by-app-id"].asBool()) {
+    std::stable_sort(tasks_.begin(), tasks_.end(),
+                     [](const std::unique_ptr<Task> &a, const std::unique_ptr<Task> &b) {
+                       return a->app_id() < b->app_id();
+                     });
+
+    for (unsigned long i = 0; i < tasks_.size(); i++) {
+      move_button(tasks_[i]->button, i);
+    }
+  }
+#else
   if (config_["sort-by-app-id"].asBool()) {
     std::stable_sort(tasks_.begin(), tasks_.end(),
                      [](const std::unique_ptr<Task> &a, const std::unique_ptr<Task> &b) {
@@ -654,8 +841,22 @@ void Taskbar::update() {
       move_button(tasks_[i]->button, i);
     }
   }
+#endif
 
   AModule::update();
+}
+
+bool Taskbar::active_first_enabled() const {
+  if (!config_["active-first"].isBool() || !config_["active-first"].asBool()) {
+    return false;
+  }
+  if (sort_by_workspace_) {
+    return false;
+  }
+  if (config_["sort-by-app-id"].isBool() && config_["sort-by-app-id"].asBool()) {
+    return false;
+  }
+  return true;
 }
 
 static void tm_handle_toplevel(void *data, struct zwlr_foreign_toplevel_manager_v1 *manager,

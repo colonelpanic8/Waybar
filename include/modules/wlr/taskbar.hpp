@@ -79,6 +79,7 @@ class Task {
   std::string name_;
   std::string title_;
   std::string app_id_;
+  std::string app_id_raw_;
   uint32_t state_ = 0;
 
   int32_t drag_start_x;
@@ -97,6 +98,7 @@ class Task {
   uint32_t id() const { return id_; }
   std::string title() const { return title_; }
   std::string app_id() const { return app_id_; }
+  std::string app_id_raw() const { return app_id_raw_.empty() ? app_id_ : app_id_raw_; }
   uint32_t state() const { return state_; }
   bool maximized() const { return state_ & MAXIMIZED; }
   bool minimized() const { return state_ & MINIMIZED; }
@@ -145,11 +147,13 @@ class Taskbar : public waybar::AModule {
   Taskbar(const std::string &, const waybar::Bar &, const Json::Value &);
   ~Taskbar();
   void update();
+  bool active_first_enabled() const;
 
  private:
   const waybar::Bar &bar_;
   Gtk::Box box_;
   std::vector<TaskPtr> tasks_;
+  bool sort_by_workspace_ = false;
 
   IconLoader icon_loader_;
   std::unordered_set<std::string> ignore_list_;

@@ -57,6 +57,11 @@ Addressed by *wlr/taskbar*
 	default: false ++
 	If set to true, group tasks by their app_id. Cannot be used with 'active-first'.
 
+*sort-by-workspace*: ++
+	typeof: bool ++
+	default: false ++
+	If set to true, group tasks by their workspace (Hyprland only). Requires Waybar to be built with Hyprland support and running under Hyprland. Cannot be used with 'active-first'. Can be combined with 'sort-by-app-id' to order within each workspace.
+
 *on-click*: ++
 	typeof: string ++
 	The action which should be triggered when clicking on the application button with the left mouse button.
